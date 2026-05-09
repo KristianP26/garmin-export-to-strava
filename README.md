@@ -104,9 +104,37 @@ python3 upload_export.py /path/to/unzipped_export
 python3 upload_export.py /path/to/unzipped_export --type running --limit 5
 ```
 
+### Upload only activities in a date range
+
+Useful if Strava already has some recent activities and you want to import only older history without creating duplicates.
+
+```bash
+# Only activities before 2026-05-01 (exclusive)
+python3 upload_export.py /path/to/unzipped_export --before 2026-05-01
+
+# Only activities on/after 2024-01-01 (inclusive)
+python3 upload_export.py /path/to/unzipped_export --after 2024-01-01
+
+# Combined: activities in 2024 only
+python3 upload_export.py /path/to/unzipped_export --after 2024-01-01 --before 2025-01-01
+```
+
+Both flags filter on `startTimeLocal` (the activity's local start time).
+
 ### Re-run after hitting Strava's rate limit
 
 Just run the same command again — `synced.db` tracks what's already been uploaded and skips it automatically.
+
+### Auto-resume on Windows (`run_until_done.ps1`)
+
+For large imports that span multiple 15-min rate-limit windows, this PowerShell wrapper re-runs the upload in a loop, sleeping ~16 min between batches until everything is synced.
+
+```powershell
+# Edit the script first to point at your export folder / date filter, then:
+.\run_until_done.ps1
+```
+
+Stops automatically when the DB has marked all activities synced (max 15 batches). Daily 1,000-upload limit still applies — for very large exports (>1,000 activities), you'll need to wait until Strava's daily limit resets at midnight UTC.
 
 ---
 
@@ -157,6 +185,7 @@ After this one-time sync, enable the **native Garmin → Strava integration** so
 |---|---|
 | `upload_export.py` | Main upload script |
 | `setup_strava.py` | Interactive Strava OAuth setup |
+| `run_until_done.ps1` | Windows PowerShell wrapper that auto-resumes after each rate-limit hit |
 | `requirements.txt` | Python dependencies |
 | `.env` | Your Strava credentials *(gitignored)* |
 | `synced.db` | Upload history database *(gitignored)* |
