@@ -208,6 +208,36 @@ def strava_refresh_access_token() -> str:
     return resp.json()["access_token"]
 
 
+class StravaShortRateLimit(RuntimeError):
+    """Hit the 15-min rate limit. Wait ~16 min and retry."""
+
+
+class StravaDailyRateLimit(RuntimeError):
+    """Hit the daily rate limit. Wait until midnight UTC."""
+
+
+def _classify_429(resp) -> RuntimeError:
+    """Distinguish 15-min vs daily limit using X-RateLimit-Usage/-Limit headers.
+
+    Strava sends both as comma-separated `short,long` (e.g. usage="201,1026" with
+    limit="200,2000"). If long_used >= long_limit → daily; else 15-min.
+    """
+    usage = resp.headers.get("X-RateLimit-Usage", "")
+    limit = resp.headers.get("X-RateLimit-Limit", "")
+    try:
+        u_short, u_long = (int(x) for x in usage.split(",", 1))
+        l_short, l_long = (int(x) for x in limit.split(",", 1))
+        if u_long >= l_long:
+            return StravaDailyRateLimit(
+                f"Strava daily limit hit ({u_long}/{l_long}) — wait until midnight UTC"
+            )
+        return StravaShortRateLimit(
+            f"Strava 15-min limit hit ({u_short}/{l_short}) — wait ~16 min and re-run"
+        )
+    except (ValueError, AttributeError):
+        return StravaShortRateLimit("Strava rate limit hit — wait ~16 min and re-run")
+
+
 def strava_upload(access_token: str, fit_path: Path, activity: dict) -> str:
     sport_type = ACTIVITY_MAP.get(activity.get("activityType", "running"), "Workout")
     name = activity.get("name") or "Imported activity"
@@ -223,8 +253,7 @@ def strava_upload(access_token: str, fit_path: Path, activity: dict) -> str:
     if resp.status_code in (400, 409) and "duplicate" in resp.text.lower():
         return "duplicate"
     if resp.status_code == 429:
-        # Strava rate limit (100/15min, 1000/day) — back off
-        raise RuntimeError("Strava rate limit hit — wait 15 min and re-run")
+        raise _classify_429(resp)
     resp.raise_for_status()
     upload_id = resp.json()["id"]
 
@@ -232,6 +261,8 @@ def strava_upload(access_token: str, fit_path: Path, activity: dict) -> str:
         time.sleep(2)
         s = requests.get(f"https://www.strava.com/api/v3/uploads/{upload_id}",
                          headers={"Authorization": f"Bearer {access_token}"})
+        if s.status_code == 429:
+            raise _classify_429(s)
         s.raise_for_status()
         info = s.json()
         if info.get("activity_id"):
@@ -322,17 +353,19 @@ def main():
     access_token = strava_refresh_access_token()
     token_at = time.time()
     errors = []
+    attempted = 0
+    daily_limit_hit = False
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for activity, (zp, member) in tqdm(to_sync, desc="Uploading", unit="act"):
             aid = str(activity.get("activityId"))
+            attempted += 1
 
             if time.time() - token_at > 3000:
                 access_token = strava_refresh_access_token()
                 token_at = time.time()
 
             try:
-                # Extract FIT file from zip
                 with zipfile.ZipFile(zp) as zf:
                     fit_path = Path(tmpdir) / f"{aid}.fit"
                     fit_path.write_bytes(zf.read(member))
@@ -341,25 +374,38 @@ def main():
                 mark_synced(conn, aid, strava_id)
                 tag = "DUP" if strava_id == "duplicate" else "OK "
                 stl = str(activity.get('startTimeLocal', ''))[:19]
-                tqdm.write(f"  {tag} {stl}  {activity.get('name','')}  → {strava_id}")
+                tqdm.write(f"  {tag} {stl}  {activity.get('name','')}  -> {strava_id}")
+            except StravaDailyRateLimit as e:
+                stl = str(activity.get('startTimeLocal', ''))[:19]
+                tqdm.write(f"  ERR {stl}  {activity.get('name','')}: {e}")
+                errors.append((aid, activity.get("name", ""), str(e)))
+                daily_limit_hit = True
+                print(f"\n{e}")
+                print("Stopping. Daily limit resets at midnight UTC.")
+                break
+            except StravaShortRateLimit as e:
+                stl = str(activity.get('startTimeLocal', ''))[:19]
+                tqdm.write(f"  ERR {stl}  {activity.get('name','')}: {e}")
+                errors.append((aid, activity.get("name", ""), str(e)))
+                print(f"\n{e}")
+                print("Stopping. Re-run after the 15-min window resets.")
+                break
             except Exception as e:
                 err_str = str(e)
                 stl = str(activity.get('startTimeLocal', ''))[:19]
                 tqdm.write(f"  ERR {stl}  {activity.get('name','')}: {err_str}")
                 errors.append((aid, activity.get("name", ""), err_str))
-                if "rate limit" in err_str.lower():
-                    print("\nStrava rate limit reached. Stopping. Re-run later to resume.")
-                    break
-            finally:
-                time.sleep(0.4)  # ~150 uploads / 15-min Strava window
 
-    print(f"\nDone. {len(to_sync) - len(errors)} processed, {len(errors)} failed.")
+    succeeded = attempted - len(errors)
+    print(f"\nDone. {succeeded} succeeded, {len(errors)} failed, {len(to_sync) - attempted} not attempted.")
     if errors:
         print("\nFailures:")
         for aid, name, err in errors[:20]:
             print(f"  {aid}  {name}: {err}")
         if len(errors) > 20:
             print(f"  ... and {len(errors) - 20} more")
+    if daily_limit_hit:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
