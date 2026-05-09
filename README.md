@@ -125,16 +125,29 @@ Both flags filter on `startTimeLocal` (the activity's local start time).
 
 Just run the same command again — `synced.db` tracks what's already been uploaded and skips it automatically.
 
-### Auto-resume on Windows (`run_until_done.ps1`)
+### Auto-resume wrapper (`run_until_done.ps1` / `run_until_done.sh`)
 
-For large imports that span multiple 15-min rate-limit windows, this PowerShell wrapper re-runs the upload in a loop, sleeping ~16 min between batches until everything is synced.
+For large imports that span multiple 15-min rate-limit windows, these wrappers re-run the upload in a loop, sleeping ~16 min between batches until everything is synced.
+
+**Windows (PowerShell):**
 
 ```powershell
-# Edit the script first to point at your export folder / date filter, then:
+$env:EXPORT_DIR = "C:\path\to\unzipped_export"
+$env:BEFORE = "2026-05-01"     # optional date cutoff
 .\run_until_done.ps1
 ```
 
-Stops automatically when the DB has marked all activities synced (max 15 batches). Daily 1,000-upload limit still applies — for very large exports (>1,000 activities), you'll need to wait until Strava's daily limit resets at midnight UTC.
+**macOS / Linux (Bash):**
+
+```bash
+EXPORT_DIR=/path/to/unzipped_export BEFORE=2026-05-01 ./run_until_done.sh
+```
+
+The wrapper stops automatically when:
+- The Python script exits with code `2` (Strava's **daily** 2,000-overall limit hit — resume after midnight UTC)
+- A maximum of 15 batches have run
+
+For exports with more than ~2,000 activities, expect to resume on the following day after the daily limit resets.
 
 ---
 
@@ -163,11 +176,19 @@ UploadedFiles_*.zip         ←  raw FIT files for each activity
 
 ## Rate limits
 
-Strava allows:
-- **100 uploads per 15 minutes**
-- **1,000 uploads per day**
+Strava enforces two windows on every API key:
 
-The script sleeps briefly between uploads and stops cleanly if it hits the limit. Re-run it later and it picks up exactly where it left off.
+| Bucket | 15-min | Daily |
+|---|---|---|
+| Read (GET) | 100 | 1,000 |
+| Overall (POST + GET) | 200 | 2,000 |
+
+Each upload uses 1 POST plus 2–3 polling GETs, so in practice you'll get ~80–100 activities through every 15-minute window before stopping. The script reads `X-RateLimit-Usage` / `X-RateLimit-Limit` headers on every 429 to distinguish the two:
+
+- **15-min limit** → exit code `0`, message asks you to re-run after the window resets
+- **Daily limit** → exit code `2`, message asks you to resume after midnight UTC
+
+Re-runs always pick up exactly where they left off via `synced.db`.
 
 ---
 
@@ -185,7 +206,8 @@ After this one-time sync, enable the **native Garmin → Strava integration** so
 |---|---|
 | `upload_export.py` | Main upload script |
 | `setup_strava.py` | Interactive Strava OAuth setup |
-| `run_until_done.ps1` | Windows PowerShell wrapper that auto-resumes after each rate-limit hit |
+| `run_until_done.ps1` | Windows PowerShell auto-resume wrapper |
+| `run_until_done.sh` | macOS / Linux auto-resume wrapper |
 | `requirements.txt` | Python dependencies |
 | `.env` | Your Strava credentials *(gitignored)* |
 | `synced.db` | Upload history database *(gitignored)* |
