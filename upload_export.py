@@ -31,6 +31,10 @@ from tqdm import tqdm
 
 load_dotenv(Path(__file__).parent / ".env")
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 DB_FILE = Path(__file__).parent / "synced.db"
 
 ACTIVITY_MAP = {
@@ -246,7 +250,15 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--type", help="Filter to a single activityType (e.g. running)")
     parser.add_argument("--limit", type=int, help="Process at most N activities (for testing)")
+    parser.add_argument("--before", help="Only upload activities with startTimeLocal before YYYY-MM-DD (exclusive)")
+    parser.add_argument("--after", help="Only upload activities with startTimeLocal on/after YYYY-MM-DD (inclusive)")
     args = parser.parse_args()
+
+    from datetime import datetime, timezone
+    def _date_to_ms(s):
+        return int(datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    before_ms = _date_to_ms(args.before) if args.before else None
+    after_ms = _date_to_ms(args.after) if args.after else None
 
     export_root = Path(args.export_folder).expanduser().resolve()
     if not export_root.exists():
@@ -258,7 +270,7 @@ def main():
 
     # Load activity metadata
     acts_json = find_activities_json(export_root)
-    with open(acts_json) as f:
+    with open(acts_json, encoding="utf-8") as f:
         data = json.load(f)
     activities = data[0]["summarizedActivitiesExport"]
     print(f"Loaded {len(activities)} activities from {acts_json.name}")
@@ -266,6 +278,13 @@ def main():
     if args.type:
         activities = [a for a in activities if a.get("activityType") == args.type]
         print(f"Filtered to {len(activities)} '{args.type}' activities")
+
+    if before_ms is not None:
+        activities = [a for a in activities if a.get("startTimeLocal", 0) < before_ms]
+        print(f"Filtered to {len(activities)} activities before {args.before}")
+    if after_ms is not None:
+        activities = [a for a in activities if a.get("startTimeLocal", 0) >= after_ms]
+        print(f"Filtered to {len(activities)} activities on/after {args.after}")
 
     # Build FIT index (filtered to activity-type files, keyed by timestamp)
     cache_file = Path(__file__).parent / ".fit_index.pkl"
